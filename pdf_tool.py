@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # pdf-tool: read a PDF's text runs, and rewrite some of them in place. AGPL-3.0 (built on PyMuPDF), see LICENSE.
+# Published as https://github.com/titidutarn/pdf-tool: a change here goes there too.
 #
 #   pdf_tool.py extract in.pdf                  -> JSON on stdout: every horizontal run of text
 #                                                  {page, line, bbox, origin, text, font, size, color, hidden, ocr?}
 #   pdf_tool.py apply in.pdf edits.json out.pdf -> each edit's box erased (its text only) and its new text written
 #   pdf_tool.py stamp in.pdf marks.json out.pdf -> a signature, a line of text, a drawing placed on its pages, its fields filled, all written into them
+#   pdf_tool.py shapes in.pdf                   -> JSON on stdout: each page's size, and what is drawn on it but its text
+#   pdf_tool.py cut in.pdf cuts.json out.pdf    -> a page per cut, one of the file's with part of it taken away; their pictures as JSON on stdout
+#   pdf_tool.py alike in.pdf edits.json         -> how far a page looks from another file's, as JSON on stdout
 #
 # `in.pdf` may be an image too, a photo or a scan: it becomes a page of its size, and `out.pdf` a PDF. A page with no
 # text of its own is read by OCR (Tesseract, in PyMuPDF's wheel; its language data in tessdata/, setup.sh): its runs
@@ -23,6 +27,18 @@
 # box. A field: "ref" the object number of one of its widgets, "value" its text (its option's words), or "On" or
 # "Off" for that checkbox or radio button; every widget of the field follows, a list shows the option chosen alone.
 # Form fields and annotations are drawn into the pages first: nothing covers the marks, nothing stays to change (links do).
+# `shapes`: {"pages": [{"w", "h"}], "shapes": [...], "links": [{"page", "bbox", "uri"}]}; a shape: a "line" (x1, y1, x2, y2, width, dash?: a stroke, or a
+# box as thin as one), a "box" (bbox: a rectangle filled, its corners round or not), a "dot" (x, y, r: a list's bullet), "art" (bbox: any
+# other drawing), an "image" (bbox) or a "clip" (bbox: what a part of the page is held in, a table's cell for one); its color; only what
+# shows of each, what can't be seen (transparent, out of what holds it) left out. Form fields and annotations are drawn into the pages first.
+#
+# A cut: {"page", "text": [boxes whose text goes], "zones": [boxes emptied of their text and drawings], "only"?: the box kept, all the rest gone}.
+# In a zone a line is cut at its edges, a fill mostly outside it or around it stays (the page's own background, a panel), a picture too; with "only", nothing stays
+# around the box: the page is see-through there, and its picture is that box's. A picture: a WebP in base64, 200 dots an inch.
+#
+# `alike`, edits.json being {"other": the other file, a PDF in base64, "pages": [a page of in.pdf, one of the other's]}: {"off": [[x, y]]}, the
+# squares (SPOT points a side) where one shows what the other doesn't, NEAR points around.
+#
 # Exit 2: the PDF is protected (it opens only with a password); exit 3: a character no font here can draw; exit 4: no such page;
 # exit 5: no such field, or it doesn't take that value.
 import base64
@@ -35,7 +51,7 @@ import sys
 import numpy as np
 import pillow_heif
 import pymupdf
-from PIL import Image, ImageOps, ImageSequence
+from PIL import Image, ImageFilter, ImageOps, ImageSequence
 
 pillow_heif.register_heif_opener()
 
@@ -456,6 +472,279 @@ def stamp(src, marks, dst):
     doc.save(dst, garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP)
 
 
+def dashes(d):
+    """A dashed stroke's dashes and gaps, « [3 2] 0 »; none when it is whole."""
+    return [float(n) for n in re.findall(r"[\d.]+", (d.get("dashes") or "").split("]")[0])]
+
+
+def color_of(c):
+    return sum(int(round(v * 255)) << b for v, b in zip(c, (16, 8, 0)))
+
+
+def seen(d, what):
+    """Its stroke's or its fill's colour; None when it has none, or a transparent one."""
+    c, opacity = d.get("color" if what == "stroke" else "fill"), d.get(f"{what}_opacity")
+    return c if c is not None and d["type"] != ("f" if what == "stroke" else "s") and (opacity is None or opacity > 0.02) else None
+
+
+# A fill this thin is a line; a small round one, as wide as high, a bullet.
+THIN = 2.5
+DOT = 7
+
+
+def cross(a, b):
+    """What two boxes share, a flat one (a line's) too; None when nothing."""
+    x0, y0, x1, y1 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    return pymupdf.Rect(x0, y0, x1, y1) if x0 <= x1 and y0 <= y1 else None
+
+
+def drawings(page):
+    """Its drawings, each with what holds it (`held`, the box out of which it doesn't show) and what shows of it (`shown`); and those boxes."""
+    out, holds, clips = [], [], []
+    everywhere = page.rect + (-50, -50, 50, 50)
+    for d in page.get_drawings(extended=True):
+        while holds and holds[-1][0] >= d["level"]:
+            holds.pop()
+        if d["type"] == "clip":
+            box = cross(holds[-1][1] if holds else everywhere, d["scissor"])
+            holds.append((d["level"], box or pymupdf.Rect(0, 0, 0, 0)))
+            if box and list(box) not in clips:
+                clips.append(list(box))
+        elif d["type"] != "group":
+            d["held"] = holds[-1][1] if holds else everywhere
+            d["shown"] = cross(d["rect"], d["held"])
+            out.append(d)
+    return out, clips
+
+
+def sides(r):
+    return [(r.tl, r.tr), (r.tr, r.br), (r.bl, r.br), (r.tl, r.bl)]
+
+
+def segments(d):
+    """The straight lines a path strokes, as far as they show; None when it has a curve."""
+    out = []
+    for item in d["items"]:
+        if item[0] == "l":
+            out.append((item[1], item[2]))
+        elif item[0] == "re":
+            out += sides(pymupdf.Rect(item[1]))
+        elif item[0] == "qu":
+            q = item[1]
+            out += [(q.ul, q.ur), (q.ur, q.lr), (q.ll, q.lr), (q.ul, q.ll)]
+        else:
+            return None
+    shown = []
+    for a, b in out:
+        # Half its width may show when the line itself is just out of its box.
+        w = (d.get("width") or 0.5) / 2
+        r = cross(pymupdf.Rect(a, b).normalize(), d["held"] + (-w, -w, w, w))
+        if r is None:
+            continue
+        flat, up = abs(a.y - b.y) < 0.1, abs(a.x - b.x) < 0.1
+        shown.append((pymupdf.Point(r.x0, a.y), pymupdf.Point(r.x1, a.y)) if flat else (pymupdf.Point(a.x, r.y0), pymupdf.Point(a.x, r.y1)) if up else (a, b))
+    return shown
+
+
+def shapes(path):
+    """What is drawn on the pages but their text."""
+    doc = load(path)
+    if doc.needs_pass:
+        sys.exit(2)
+    doc.bake()
+    pages, out, links = [], [], []
+    for page in doc:
+        page.remove_rotation()
+        pages.append({"w": page.rect.width, "h": page.rect.height})
+        add = lambda t, **k: out.append({"page": page.number, "t": t, **k})
+        drawn, clips = drawings(page)
+        for d in drawn:
+            stroke, fill = seen(d, "stroke"), seen(d, "fill")
+            if d["shown"] is None:
+                continue
+            lines = segments(d)
+            if stroke is not None and lines is None:
+                add("art", bbox=list(d["shown"]), color=color_of(stroke))
+            elif stroke is not None:
+                dash = dashes(d)
+                for a, b in lines:
+                    add("line", x1=min(a.x, b.x), y1=min(a.y, b.y), x2=max(a.x, b.x), y2=max(a.y, b.y), width=d.get("width") or 0.5, color=color_of(stroke), **({"dash": dash} if any(dash) else {}))
+            if fill is None:
+                continue
+            # A path may fill several rectangles at once (a table's rules).
+            rects = [cross(i[1], d["held"]) for i in d["items"]] if all(i[0] == "re" for i in d["items"]) else [d["shown"]]
+            for q in rects:
+                if q is None or max(q.width, q.height) < 0.05:
+                    continue
+                if q.height <= THIN < q.width:
+                    add("line", x1=q.x0, y1=(q.y0 + q.y1) / 2, x2=q.x1, y2=(q.y0 + q.y1) / 2, width=q.height, color=color_of(fill))
+                elif q.width <= THIN < q.height:
+                    add("line", x1=(q.x0 + q.x1) / 2, y1=q.y0, x2=(q.x0 + q.x1) / 2, y2=q.y1, width=q.width, color=color_of(fill))
+                elif max(q.width, q.height) <= DOT and abs(q.width - q.height) < 0.8:
+                    add("dot", x=(q.x0 + q.x1) / 2, y=(q.y0 + q.y1) / 2, r=q.width / 2, color=color_of(fill))
+                # A rectangle, round at its corners or not: straight, or its curves in its corners only.
+                elif lines is not None and len(d["items"]) <= 5 or lines is None and len(d["items"]) <= 9:
+                    add("box", bbox=list(q), color=color_of(fill))
+                else:
+                    add("art", bbox=list(q), color=color_of(fill))
+        for i in page.get_image_info():
+            add("image", bbox=list(i["bbox"]), color=0)
+        for c in clips:
+            add("clip", bbox=c, color=0)
+        links += [{"page": page.number, "bbox": list(l["from"]), "uri": l["uri"]} for l in page.get_links() if l.get("uri")]
+    return {"pages": pages, "shapes": out, "links": links}
+
+
+def outside(a, b, zones):
+    """What of the line from `a` to `b` is out of the zones, when it runs across or down; a slanted one whole or not at all."""
+    flat, up = abs(a.y - b.y) < 0.1, abs(a.x - b.x) < 0.1
+    if not flat and not up:
+        return [] if any(pymupdf.Rect(z).intersects(pymupdf.Rect(a, b).normalize()) for z in zones) else [(a, b)]
+    lo, hi = sorted((a.x, b.x) if flat else (a.y, b.y))
+    left = [(lo, hi)]
+    for z in zones:
+        z = pymupdf.Rect(z)
+        if not (z.y0 <= a.y <= z.y1 if flat else z.x0 <= a.x <= z.x1):
+            continue
+        s, e = (z.x0, z.x1) if flat else (z.y0, z.y1)
+        left = [(p, q) for l, h in left for p, q in ((l, min(h, s)), (max(l, e), h)) if q - p > 0.5]
+    return [(pymupdf.Point(p, a.y), pymupdf.Point(q, a.y)) if flat else (pymupdf.Point(a.x, p), pymupdf.Point(a.x, q)) for p, q in left]
+
+
+def redraw_path(page, d, over):
+    """A drawing as it was, held in the same box: under everything else of the page, or over it."""
+    shape = page.new_shape()
+    for item in d["items"]:
+        if item[0] == "l":
+            shape.draw_line(item[1], item[2])
+        elif item[0] == "re":
+            shape.draw_rect(item[1])
+        elif item[0] == "qu":
+            shape.draw_quad(item[1])
+        else:
+            shape.draw_bezier(*item[1:])
+    fill, stroke = seen(d, "fill"), seen(d, "stroke")
+    shape.finish(fill=fill, color=stroke, width=d.get("width") or 0, dashes=d.get("dashes"), even_odd=bool(d.get("even_odd")), closePath=bool(d.get("closePath", True)), fill_opacity=d.get("fill_opacity") or 1, stroke_opacity=d.get("stroke_opacity") or 1)
+    if not d["held"].contains(d["rect"]):
+        r = (d["held"] * page.transformation_matrix).normalize()
+        shape.totalcont = f"\nq\n{r.x0:g} {r.y0:g} {r.width:g} {r.height:g} re W n\n{shape.totalcont}Q\n"
+    shape.commit(overlay=over)
+
+
+def empty(page, zones, pictures):
+    """The zones without their text nor what is drawn in them. MuPDF takes a path away whole or not at all, by all of it, shown or not: only
+    those within a zone first; a line left in one (drawn in one path with others elsewhere), then every path that touches it, what stood
+    outside drawn again."""
+    before = [d for d in drawings(page)[0] if d["shown"] is not None and (seen(d, "stroke") is not None or seen(d, "fill") is not None)]
+    boxes = [pymupdf.Rect(z) for z in zones]
+    inside = lambda r: sum(abs(pymupdf.Rect(r) & z) for z in boxes)
+    # A fill stays when most of it is out of the zones, or when it holds one (a panel behind a table); a path of lines is seen line by line.
+    strokes = lambda d: segments(d) if seen(d, "fill") is None else None
+    stays = lambda d: inside(d["shown"]) < abs(d["shown"]) / 2 or not abs(d["shown"]) or any(d["shown"].contains(z) for z in boxes)
+    left = lambda d: any(outside(a, b, zones) != [(a, b)] for a, b in strokes(d)) if strokes(d) is not None else not stays(d)
+    whole = not any(left(d) and not any(z.contains(d["rect"]) for z in boxes) for d in before)
+    # A picture under a drawing (`seqno`, the page's order): what is drawn again over it stays over it.
+    behind = [(n, pymupdf.Rect(b)) for n, (what, b, *_) in enumerate(page.get_bboxlog()) if "image" in what]
+    over = lambda d: any(n < d["seqno"] and r.intersects(d["shown"] + (-0.1, -0.1, 0.1, 0.1)) for n, r in behind)
+    if pictures == pymupdf.PDF_REDACT_IMAGE_NONE:
+        for i in page.get_image_info(xrefs=True):
+            if i["xref"] and any((z + (-3, -3, 3, 3)).contains(i["bbox"]) for z in boxes):
+                page.delete_image(i["xref"])
+    for z in boxes:
+        page.add_redact_annot(z, fill=False)
+    page.apply_redactions(images=pictures, graphics=1 if whole else 2, text=0)
+    if whole:
+        return
+    # From the last one: each goes under those already back, as they were stacked; those over a picture, from the first.
+    again = [d for d in before if any(z.intersects(d["rect"] + (-0.1, -0.1, 0.1, 0.1)) for z in boxes)]
+    for d in [d for d in reversed(again) if not over(d)] + [d for d in again if over(d)]:
+        if strokes(d) is None:
+            if stays(d):
+                redraw_path(page, d, over(d))
+            continue
+        for a, b in strokes(d):
+            for p, q in outside(a, b, zones):
+                page.draw_line(p, q, color=d["color"], width=d.get("width") or 0.5, dashes=d.get("dashes"), stroke_opacity=d.get("stroke_opacity") or 1, overlay=over(d))
+
+
+PICTURE_DPI = 200
+# Every dot of it as it is; past this, one with a photo behind it nearly so.
+MAX_WHOLE = 400_000
+
+
+def picture_of(pix):
+    # MuPDF gives a see-through dot its colour times its opacity: a white line's edges would be grey on the page.
+    image = Image.frombytes("RGBa", (pix.width, pix.height), pix.samples).convert("RGBA") if pix.alpha else Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    for how in ({"lossless": True}, {"quality": 88}):
+        out = io.BytesIO()
+        image.save(out, "WEBP", **how)
+        if out.tell() < MAX_WHOLE:
+            break
+    return base64.b64encode(out.getvalue()).decode()
+
+
+def cut(src, cuts, dst):
+    """The pages of `cuts`, each upright and on its own, and their pictures."""
+    doc = load(src)
+    if doc.needs_pass:
+        sys.exit(2)
+    if any(not 0 <= c["page"] < doc.page_count for c in cuts):
+        sys.exit(4)
+    doc.bake()
+    for page in doc:
+        page.remove_rotation()
+    data = doc.tobytes()
+    out, pictures = pymupdf.open(), []
+    for c in cuts:
+        one = pymupdf.open("pdf", data)
+        one.select([c["page"]])
+        page = one[0]
+        for b in c.get("text", []):
+            r = pymupdf.Rect(b)
+            page.add_redact_annot(pymupdf.Rect(r.x0 + 0.5, r.y0 + r.height * 0.2, r.x1 - 0.5, r.y1 - r.height * 0.2), fill=False)
+        if c.get("text"):
+            page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE, graphics=pymupdf.PDF_REDACT_LINE_ART_NONE, text=pymupdf.PDF_REDACT_TEXT_REMOVE)
+        if c.get("zones"):
+            empty(page, c["zones"], pymupdf.PDF_REDACT_IMAGE_NONE)
+        only = pymupdf.Rect(c["only"]) if c.get("only") else None
+        if only:
+            r = page.rect + (-50, -50, 50, 50)
+            empty(page, [(r.x0, r.y0, r.x1, only.y0), (r.x0, only.y1, r.x1, r.y1), (r.x0, only.y0, only.x0, only.y1), (only.x1, only.y0, r.x1, only.y1)], pymupdf.PDF_REDACT_IMAGE_REMOVE)
+        page = pymupdf.open("pdf", one.tobytes(garbage=3, deflate=True))
+        sheet = out.new_page(width=page[0].rect.width, height=page[0].rect.height)
+        sheet.show_pdf_page(sheet.rect, page, 0)
+        pictures.append(picture_of(sheet.get_pixmap(dpi=PICTURE_DPI, alpha=only is not None, clip=only)))
+    out.save(dst, garbage=4, deflate=True)
+    return pictures
+
+
+# `alike`: what a page shows is looked for this far around on the other, in points; this much lighter or darker than all there, it isn't;
+# the squares counted. Both a little blurred first: a thin line is as dark wherever it falls between two rows of pixels.
+NEAR = 3
+FAR = 5
+SPOT = 6
+
+
+def alike(path, o):
+    """The squares where one page shows what the other doesn't."""
+    def picture(doc, n):
+        page = doc[n]
+        page.remove_rotation()
+        pix = page.get_pixmap(dpi=72, alpha=False, colorspace=pymupdf.csRGB)
+        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples).filter(ImageFilter.BoxBlur(1))
+
+    a, b = picture(load(path), o["pages"][0]), picture(pymupdf.open("pdf", base64.b64decode(o["other"])), o["pages"][1])
+    w, h = min(a.width, b.width) // SPOT * SPOT, min(a.height, b.height) // SPOT * SPOT
+    a, b = a.crop((0, 0, w, h)), b.crop((0, 0, w, h))
+    pixels = lambda i: np.asarray(i, np.int16)
+    off = np.zeros((h, w), bool)
+    for one, other in ((a, b), (b, a)):
+        darkest, lightest = (pixels(other.filter(f(2 * NEAR + 1))) for f in (ImageFilter.MinFilter, ImageFilter.MaxFilter))
+        off |= ((pixels(one) < darkest - FAR) | (pixels(one) > lightest + FAR)).any(axis=2)
+    spots = off.reshape(h // SPOT, SPOT, w // SPOT, SPOT).sum(axis=(1, 3))
+    return {"off": [[int(x * SPOT), int(y * SPOT)] for y, x in zip(*np.nonzero(spots >= 3))]}
+
+
 if __name__ == "__main__":
     cmd, *args = sys.argv[1:] or ["help"]
     if cmd == "extract" and len(args) == 1:
@@ -466,5 +755,13 @@ if __name__ == "__main__":
     elif cmd == "stamp" and len(args) == 3:
         with open(args[1]) as f:
             stamp(args[0], json.load(f), args[2])
+    elif cmd == "shapes" and len(args) == 1:
+        json.dump(shapes(args[0]), sys.stdout)
+    elif cmd == "cut" and len(args) == 3:
+        with open(args[1]) as f:
+            json.dump(cut(args[0], json.load(f), args[2]), sys.stdout)
+    elif cmd == "alike" and len(args) == 2:
+        with open(args[1]) as f:
+            json.dump(alike(args[0], json.load(f)), sys.stdout)
     else:
-        sys.exit("usage: pdf_tool.py extract in.pdf | apply in.pdf edits.json out.pdf | stamp in.pdf marks.json out.pdf")
+        sys.exit("usage: pdf_tool.py extract in.pdf | apply in.pdf edits.json out.pdf | stamp in.pdf marks.json out.pdf | shapes in.pdf | cut in.pdf cuts.json out.pdf | alike in.pdf edits.json")
